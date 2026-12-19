@@ -38,6 +38,8 @@ def finish(task, move=None, error=None):
     with lock:
         if active is not task:
             return
+        if "timer" in task:
+            task["timer"].cancel()
         if error:
             emit("info string " + str(error).replace("\n", " ")[:300])
         if move is None:
@@ -57,9 +59,11 @@ def stop_engine():
             except RuntimeError:
                 pass
 
-def get_engine():
+def get_engine(task=None):
     global engine
     with engine_lock:
+        if task is not None and task is not active:
+            raise InterruptedError("Search stopped")
         if engine is None:
             engine = chess.engine.SimpleEngine.popen_uci(stockfish, timeout=30)
             engine.configure({"Threads": 1, "Hash": 16})
@@ -92,10 +96,13 @@ def position(words):
     board = new
 
 class Budget:
-    def __init__(self, engine, scale):
+    def __init__(self, engine, scale, task):
+        self.task = task
         self.engine, self.scale = engine, scale
     def analyse(self, b, limit, **kwargs):
         # These are per-search limits. The whole move uses two searches.
+        if active is not self.task:
+            raise InterruptedError("Search stopped")
         nodes = max(1, int(limit.nodes * self.scale))
         return self.engine.analyse(b, chess.engine.Limit(nodes=nodes), **kwargs)
 
@@ -146,6 +153,7 @@ def go(words):
         limit = min(remaining * .08, remaining / max(1, params.get("movestogo", 30)) + .6 * increment) / 1000
     if limit is not None:
         timer = threading.Timer(max(.01, limit * .9), lambda: timeout(task))
+        task["timer"] = timer
         timer.daemon = True
         timer.start()
     scale = min(1.0, params["nodes"] / 140000) if "nodes" in params else 1.0
@@ -160,8 +168,8 @@ def go(words):
                 if active is not task:
                     return
                 task["move"] = max(allowed, key=lambda m: raw[action_index(m, snapshot.turn)])
-            worker_engine = get_engine()
-            move, _ = choose(policy, Budget(worker_engine, scale), snapshot, rating, style,
+            worker_engine = get_engine(task)
+            move, _ = choose(policy, Budget(worker_engine, scale, task), snapshot, rating, style,
                              random, task["planner"], allowed)
             with lock:
                 task["move"], task["completed"] = move, True
@@ -187,7 +195,8 @@ def main():
                 emit("uciok")
             elif cmd == "isready":
                 try:
-                    get_engine().ping()
+                    if active is None:
+                        get_engine().ping()
                 except Exception as exc:
                     emit("info string Stockfish unavailable: " + str(exc).replace("\n", " "))
                 emit("readyok")
@@ -211,12 +220,16 @@ def main():
                 stop()
             elif cmd == "quit":
                 stop()
-                if engine:
-                    engine.close()
                 return
         except (ValueError, IndexError) as exc:
             emit("info string " + str(exc).replace("\n", " "))
     stop()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        stop()
+        with engine_lock:
+            if engine is not None:
+                engine.close()

@@ -27,6 +27,12 @@ class Protocol(unittest.TestCase):
             terminal = chess.Board('7k/6Q1/6K1/8/8/8/8/8 b - - 0 1')
             self.assertFalse(engine.play(terminal, chess.engine.Limit(time=1)).move)
 
+    def test_eof_after_ready(self):
+        completed = subprocess.run([sys.executable, str(ROOT/'kursor.py')],
+                                   input="isready\n", text=True,
+                                   capture_output=True, timeout=15, check=True)
+        self.assertIn("readyok", completed.stdout)
+
     def test_stop_infinite(self):
         proc = subprocess.Popen([sys.executable, str(ROOT/'kursor.py')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         try:
