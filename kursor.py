@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kursor 2.1 UCI interface."""
+"""Kursor 3.1 alpha 1 UCI interface."""
 import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
@@ -13,6 +13,7 @@ import chess
 import chess.engine
 from learned_policy import LearnedPolicy
 from planner import Planner
+from goals import GoalPlanner, PairedPlanner
 from policy import choose
 from strategy import Strategy
 from value_net import ValueNet
@@ -22,9 +23,16 @@ policy = LearnedPolicy(ROOT / "human_chess_model.npz")
 strategy = Strategy(ROOT / "strategy.npz")
 value = ValueNet(ROOT / "value.npz")
 board = chess.Board()
-planner = Planner(strategy, value)
+experimental = True
+explain = True
+
+def new_planner():
+    return (PairedPlanner if experimental else Planner)(strategy, value)
+
+planner = new_planner()
 rating, style = 2000, "Balanced"
-stockfish = os.environ.get("STOCKFISH", shutil.which("stockfish") or "stockfish")
+stockfish = (str(Path(sys._MEIPASS)/"stockfish") if getattr(sys, "frozen", False)
+             else os.environ.get("STOCKFISH", shutil.which("stockfish") or "stockfish"))
 lock = threading.RLock()
 active = None
 engine = None
@@ -44,11 +52,14 @@ def finish(task, move=None, error=None):
             emit("info string " + str(error).replace("\n", " ")[:300])
         if move is None:
             move = task["allowed"][0] if task["allowed"] else None
+        if task.get("completed") and explain and isinstance(task["planner"], GoalPlanner) and len(task["allowed"])>1:
+            for note in task["planner"].goals.trace:
+                emit("info string " + note)
         emit("bestmove " + (move.uci() if move else "0000"))
         if task.get("completed"):
             planner = task["planner"]
         else:
-            planner = Planner(strategy, value)
+            planner = new_planner()
         active = None
 
 def stop_engine():
@@ -180,7 +191,7 @@ def go(words):
     threading.Thread(target=run, daemon=True).start()
 
 def main():
-    global rating, style, stockfish, planner
+    global rating, style, stockfish, planner, experimental, explain
     for line in sys.stdin:
         words = line.strip().split()
         if not words:
@@ -188,10 +199,12 @@ def main():
         cmd = words[0]
         try:
             if cmd == "uci":
-                emit("id name Kursor 2.1")
+                emit("id name Kursor 3.1 alpha 1")
                 emit("id author Kursor contributors")
                 emit("option name UCI_Elo type spin default 2000 min 850 max 2199")
                 emit("option name Style type combo default Balanced var Balanced var Attacker var Builder var Trader")
+                emit("option name GoalSearch type check default true")
+                emit("option name ExplainPlans type check default true")
                 emit("uciok")
             elif cmd == "isready":
                 try:
@@ -204,11 +217,17 @@ def main():
                 text = " ".join(words[2:]).split(" value ", 1)
                 if len(text) == 2:
                     name, setting = text
-                    if name == "UCI_Elo": rating = min(2199, max(850, int(setting)))
+                    if name == "GoalSearch":
+                        stop()
+                        experimental = setting.lower() == "true"
+                        planner = new_planner()
+                    elif name == "ExplainPlans":
+                        explain = setting.lower() == "true"
+                    elif name == "UCI_Elo": rating = min(2199, max(850, int(setting)))
                     elif name == "Style" and setting in ("Balanced", "Attacker", "Builder", "Trader"): style = setting
             elif cmd == "ucinewgame":
                 stop()
-                planner = Planner(strategy, value)
+                planner = new_planner()
                 if engine:
                     engine.configure({"Clear Hash": None})
             elif cmd == "position":
